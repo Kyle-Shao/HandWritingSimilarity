@@ -1,0 +1,15 @@
+# caches / bulky artifacts (data/fusion_gbm.pkl IS committed — it is the
+# shipped fusion model, regenerable with `python3 -m hwsim.calibrate`)
+__pycache__/
+*.pyc
+data/calib_samples.pkl
+data/real_features.pkl
+output/
+.DS_Store
+
+# downloaded fonts (fetch with scripts/download_fonts.py)
+fonts/downloaded/
+
+# real handwriting datasets (fetch with scripts/download_datasets.py;
+# CVL is CC-BY-NC — do not redistribute here)
+datasets/
