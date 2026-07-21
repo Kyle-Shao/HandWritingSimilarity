@@ -1,184 +1,215 @@
-# 基于图形识别的手写字体相似度辨认
+# Handwriting Similarity — cross-script writer verification from photos
 
-输入两张手写文字的照片，输出两者书写风格的相似度得分（0–100）以及
-"是否由同一人所写"的判定。**与文字内容无关、与语言无关**：中文、英文、
-法文、俄文、日文、韩文、阿拉伯文等均可有效识别，两张照片写的内容可以
-完全不同。
+[中文文档 / Chinese version](README.zh-CN.md)
+
+Given two photos of handwritten text, this tool outputs a 0–100 similarity
+score of the *writing style* and a verdict on whether both were written by
+the same person. It is **content-independent and script-independent**: the
+two photos may contain completely different text, in Chinese, English,
+French, Russian, Japanese, Korean, Arabic and more.
 
 ```
-python3 compare.py 照片A.jpg 照片B.jpg
+python3 compare.py photoA.jpg photoB.jpg
 ```
 
 ```
 ==============================================================
-           手写字体相似度分析报告
+           手写字体相似度分析报告  (Handwriting Similarity Report)
 ==============================================================
-  相似度得分:  97.0 / 100
-  判定阈值:    34.7（灰色地带 ±8）
-  结论:        ✅ 两张照片中的笔迹很可能出自同一人
+  Similarity score:  97.0 / 100
+  Decision threshold: 34.7 (gray zone ±8)
+  Verdict:            ✅ most likely written by the same person
 --------------------------------------------------------------
-  分维度对比（书写风格特征）:
-    特征                图片A     图片B
-    倾斜角度            +7.2°     +7.0°
-    字形高宽比(log2)    -0.37     -0.34
-    笔画粗细(相对字高)   0.154     0.119
-    连块宽度(连笔程度)   0.96      0.73
+  Per-dimension comparison (writing style features):
+    feature                photo A    photo B
+    slant angle            +7.2°      +7.0°
+    aspect ratio (log2)    -0.37      -0.34
+    stroke width (rel.)     0.154      0.119
+    blob width (cursiveness) 0.96      0.73
     ...
 ==============================================================
 ```
 
-## 安装与运行
+(The CLI report itself is in Chinese; use `--json` for a
+language-neutral machine-readable result.)
+
+## Install & run
 
 ```bash
-# 1. 依赖（Python ≥ 3.10）
+# 1. Dependencies (Python >= 3.10)
 python3 -m pip install opencv-python-headless numpy scipy scikit-learn \
-                       pillow fonttools matplotlib
+                       pillow fonttools matplotlib arabic-reshaper python-bidi
 
-# 2. （可选，重新标定时需要）下载各语言开源手写字体
+# 2. (Optional, needed for recalibration) download open-license handwriting fonts
 python3 scripts/download_fonts.py
 
-# 3. （可选）下载真实笔迹数据集（CVL/CERUG/Firemaker，约 1.4 GB）
+# 3. (Optional) download real handwriting datasets (CVL/CERUG/Firemaker, ~1.4 GB)
 python3 scripts/download_datasets.py
 
-# 4. （可选）重新标定——仓库已附带标定好的 data/calibration.json + 融合模型
+# 4. (Optional) recalibrate — a calibrated model ships in data/
 python3 -m hwsim.calibrate --writers-per-script 32 --samples 4 --real --regen
 
-# 5. 比较两张照片
-python3 compare.py A.jpg B.jpg              # 中文报告
-python3 compare.py A.jpg B.jpg --json       # JSON 结果
-python3 compare.py A.jpg B.jpg --debug-dir output/debug   # 保存二值化中间图
+# 5. Compare two photos
+python3 compare.py A.jpg B.jpg              # report (Chinese)
+python3 compare.py A.jpg B.jpg --json       # JSON output
+python3 compare.py A.jpg B.jpg --debug-dir output/debug   # save binarized intermediates
 
-# 6. 生成演示样例并试用
+# 6. Generate demo samples and try it out
 python3 scripts/make_demo_samples.py
 python3 compare.py samples/chinese_writer1_a.jpg samples/chinese_writer1_b.jpg
 
-# 7. 单元测试
+# 7. Unit tests
 python3 -m pytest tests/ -q
 ```
 
-## 工作原理
+## How it works
 
-### 1. 预处理（`hwsim/preprocess.py`）
+### 1. Preprocessing (`hwsim/preprocess.py`)
 
-照片 → 灰度 → **光照展平**（中值滤波估计背景，消除阴影/侧光）→
-自适应二值化（Gaussian 自适应阈值，自动识别墨迹极性，深底浅字也可）→
-去噪点 → 裁剪 → **尺度归一化**：估计"字符高度中位数"并缩放到 48 px。
-此后所有特征都以字符高度为单位度量，与拍摄距离、照片分辨率无关。
+Photo → grayscale → **illumination flattening** (median-filter background
+estimate removes shadows and side-lighting) → adaptive binarization
+(Gaussian adaptive threshold with automatic ink-polarity detection, so
+light-on-dark writing also works) → despeckling → cropping → **scale
+normalization**: the median character height is estimated and rescaled to
+48 px. All downstream features measure lengths in character-height units,
+making them invariant to photo resolution and shooting distance.
 
-### 2. 风格特征（`hwsim/features.py`）
+### 2. Style features (`hwsim/features.py`)
 
-所有特征只关心"**怎么写**"，不关心"写了什么"，因此跨语言通用：
+Every feature captures *how* something is written, never *what* is
+written — which is what makes the method work across scripts:
 
-| 特征 | 对应的鉴别角度 |
+| Feature | Discriminating aspect |
 |---|---|
-| 倾斜角度（近竖笔画方向的加权圆均值）+ 方向分布直方图 | **倾斜角度** |
-| 连块宽度、连块数/笔迹路径长度、骨架端点/交叉点密度 | **连笔程度** |
-| 连通域高宽比分布、填充度分布 | **高矮胖瘦** |
-| 笔画粗细（距离变换 + 骨架）及其变化幅度 | 笔压/笔具习惯 |
-| Hinge 特征（轮廓上每点前后两条切线的联合角度直方图，78 维） | 笔锋、转折、弧度等微观风格 |
-| 曲率分布、黑游程分布（横/纵） | 圆滑度、笔画节奏 |
+| Slant angle (weighted circular mean of near-vertical stroke directions) + direction histogram | **slant** |
+| Blob width, components per pen-path length, skeleton endpoint/junction densities | **cursive connectivity** |
+| Connected-component aspect-ratio and extent distributions | **letter proportions (tall/short/wide/narrow)** |
+| Stroke width via distance transform + skeleton, and its variation | pen/pressure habits |
+| Hinge feature at two scales (joint histogram of the two contour-leg angles at each contour point; 78 + 136 dims) | micro-style: curvature, turns, pen lifts |
+| Curvature histogram, black run-length histograms (h/v) | roundness, stroke rhythm |
 
-其中 Hinge 特征（Bulacu & Schomaker）是笔迹鉴别领域公认最强的
-传统特征，对文字系统不敏感。
+The hinge feature (Bulacu & Schomaker) is the strongest classical
+writer-identification feature and is script-insensitive.
 
-### 3. 相似度融合与阈值（`hwsim/similarity.py`、`hwsim/calibrate.py`）
+### 3. Similarity fusion and threshold (`hwsim/similarity.py`, `hwsim/calibrate.py`)
 
-- 每个特征算一个距离（直方图用卡方距离，标量用绝对差），共 23 维。
-- 用**梯度提升树**（HistGradientBoosting）把 23 维距离融合成"同一人
-  概率"，得分 = 概率 × 100；另存一份逻辑回归权重用作降级评分与
-  逐特征贡献解释。
-- 训练数据 = **合成伪书写者 + 三个真实笔迹数据集**：
-  - 合成：每个字体 × 两种明显不同的固定书写风格（倾斜、宽窄、笔画
-    粗细、基线波动）为一名"书写者"，写不同文本、不同大小渲染、
-    施加拍照退化（透视、旋转、阴影、噪声、JPEG）与日常波动（±3°
-    斜度漂移、换笔粗细变化）；异人对中 50% 为"同字形不同风格"
-    困难负例。6 种文字 × 32 人 × 4 样本 = 768 张。
-  - 真实：CVL（310 人，每人 5–7 页不同文本）、CERUG-EN（105 人）、
-    Firemaker（250 人）——共 **665 名真实书写者、3005 个样本**（词图
-    数据集按文件名中的原始坐标重建成整页）。
-  - 训练时真实样本对上限为合成对的 2 倍，防止单一域主导权重。
-- 按**字体家族 / 真实书写者**分层三分为训练(55%)/验证(15%)/评估(30%)：
-  训练集拟合模型，验证集取等错误率（EER）点定阈值，评估集（从未
-  参与标定的家族与书写者）报告最终指标。
-- 阈值附带 ±8 分灰色地带："疑似"不强行下结论。
-- 阿拉伯文通过 arabic-reshaper + python-bidi 做连写整形后渲染。
+- One distance per feature (chi-square for histograms, absolute difference
+  for scalars) — 23 dimensions total.
+- A **gradient-boosted trees** model (HistGradientBoosting) fuses the 23
+  distances into P(same writer); score = probability × 100. A logistic
+  regression is stored alongside as a fallback scorer and for the
+  interpretable per-feature contribution breakdown.
+- Training data = **synthetic pseudo-writers + three real datasets**:
+  - Synthetic: each font × two clearly different persistent styles
+    (slant, width, stroke weight, baseline wobble) acts as one "writer",
+    rendering different text at different sizes with photo-like
+    degradation (perspective, rotation, shadows, noise, JPEG) and
+    realistic day-to-day drift (±3° slant, pen changes). 50% of negative
+    pairs are hard negatives: same letterforms, different hand.
+    6 scripts × 32 writers × 4 samples = 768 images.
+  - Real: CVL (310 writers, 5–7 pages of different text each), CERUG-EN
+    (105 writers), Firemaker (250 writers) — **665 real writers, 3005
+    samples** (word-image datasets are reassembled into full pages using
+    the original page coordinates embedded in the filenames).
+  - Real training pairs are capped at 2× the synthetic pairs so neither
+    domain dominates the fusion.
+- Split is **stratified by typeface family / real writer** into
+  train (55%) / val (15%) / eval (30%): the model is fitted on train, the
+  threshold is placed at the equal-error-rate point on val, and metrics
+  are reported on eval — families and writers never seen in calibration.
+- A ±8 gray zone around the threshold yields an explicit "uncertain"
+  verdict instead of a forced decision.
+- Arabic is rendered with proper shaping via arabic-reshaper + python-bidi.
 
-### 4. 标定结果（留出评估集上的表现）
+### 4. Results (held-out evaluation)
 
-评估集的字体家族与真实书写者从未参与训练与阈值选取：
+Eval families and writers never participated in training or threshold
+selection:
 
-| 评估子集 | AUC | 阈值下准确率 |
+| Evaluation subset | AUC | Accuracy @ threshold |
 |---|---|---|
-| **真实笔迹 CVL**（310 人整页，英/德） | 0.997 | 96.6% |
-| **真实笔迹 Firemaker**（250 人，荷兰语） | 0.977 | 92.7% |
-| **真实笔迹 CERUG-EN**（105 人，英语） | 0.936 | 87.0% |
-| 合成·拉丁（英/法） | 0.966 | 88.6% |
-| 合成·西里尔（俄） | 0.987 | 95.2% |
-| 合成·中文 | 0.964 | 91.7% |
-| 合成·日文（汉字+假名） | 0.978 | 93.8% |
-| 合成·韩文 | 0.982 | 94.1% |
-| 合成·阿拉伯文 | 0.942 | 86.4% |
-| **总体** | **0.987** | **94.7%**（EER 5.3%） |
+| **Real: CVL** (310 writers, full pages, EN/DE) | 0.997 | 96.6% |
+| **Real: Firemaker** (250 writers, Dutch) | 0.977 | 92.7% |
+| **Real: CERUG-EN** (105 writers, English) | 0.936 | 87.0% |
+| Synthetic: Latin (EN/FR) | 0.966 | 88.6% |
+| Synthetic: Cyrillic (RU) | 0.987 | 95.2% |
+| Synthetic: Chinese | 0.964 | 91.7% |
+| Synthetic: Japanese (kanji+kana) | 0.978 | 93.8% |
+| Synthetic: Korean | 0.982 | 94.1% |
+| Synthetic: Arabic | 0.942 | 86.4% |
+| **Overall** | **0.987** | **94.7%** (EER 5.3%) |
 
-跨 3 个随机分割种子的稳定性：AUC 0.985–0.990、准确率 93.8–95.6%。
-"同字形、不同书写风格"的困难负例拒绝率 92.2%。判定阈值 34.7
-（验证集 EER 点），灰色地带 ±8。作为对比：仅用合成字体标定时，
-真实笔迹上的准确率只有 84.2%——混入真实数据训练带来了约 **+10 个
-百分点**的真实场景提升。得分分布图见 `output/score_distributions.png`。
+Stability across 3 random split seeds: AUC 0.985–0.990, accuracy
+93.8–95.6%. Hard negatives ("same letterforms, different hand") are
+rejected at 92.2%. Decision threshold 34.7 (validation EER point), gray
+zone ±8. For comparison, calibrating on synthetic fonts alone yields only
+84.2% accuracy on real handwriting — mixing real data into training buys
+roughly **+10 percentage points** in the real-photo setting. Score
+distributions: `output/score_distributions.png`.
 
-## 训练数据说明
+## Training data
 
-标定数据来自三处（`.gitignore` 排除数据本体，脚本可一键重新获取）：
+Calibration data comes from three sources (the data itself is
+git-ignored; scripts re-fetch everything):
 
-1. **真实笔迹数据集**（`scripts/download_datasets.py`，来自 Zenodo）：
-   - [CVL 数据库](https://zenodo.org/records/1492267)：310 名书写者，
-     每人 5–7 页不同文本的整页手写扫描（CC-BY-NC-4.0，仅限非商业研究）；
-   - [CERUG-EN 与 Firemaker](https://zenodo.org/records/13258163)：
-     105 + 250 名书写者的词级图像（CC-BY-4.0），本项目按文件名内嵌的
-     原始页面坐标将词图重建为整页样本；
-2. **开源手写字体**（`scripts/download_fonts.py`）：从 Google Fonts
-   官方仓库下载 33 个 OFL 协议手写风格字体（中文的马善政/柳建毛草/
-   志忙星、日文的 Yomogi/Klee One、韩文的 Nanum Pen Script、俄文的
-   Marck Script/Neucha、英法文的 Caveat/Patrick Hand 等）；
-3. **本机字体**：自动扫描 macOS 系统字体（约 460 个字面，含 .ttc
-   集合内的全部字面），按 Unicode 覆盖率归入各文字系统。
+1. **Real handwriting datasets** (`scripts/download_datasets.py`, from Zenodo):
+   - [CVL database](https://zenodo.org/records/1492267): 310 writers,
+     5–7 full handwritten pages each (CC-BY-NC-4.0, non-commercial
+     research only);
+   - [CERUG-EN & Firemaker](https://zenodo.org/records/13258163):
+     word-level images of 105 + 250 writers (CC-BY-4.0); this project
+     reassembles them into full pages using the original page coordinates
+     embedded in the filenames.
+2. **Open-license handwriting fonts** (`scripts/download_fonts.py`):
+   33 OFL fonts from the Google Fonts repository (Ma Shan Zheng /
+   Liu Jian Mao Cao / Zhi Mang Xing for Chinese, Yomogi / Klee One for
+   Japanese, Nanum Pen Script for Korean, Marck Script / Neucha for
+   Russian, Caveat / Patrick Hand for English & French, etc.).
+3. **Local system fonts**: ~460 faces auto-scanned on macOS (including
+   all faces inside .ttc collections), bucketed per script by Unicode
+   coverage.
 
-需要注册的封闭数据集（IAM、CASIA、KHATT 等）未使用；如你自行取得，
-把样本整理成"书写者 ID → 图片列表"接入 `hwsim/realdata.py` 即可，
-特征与融合逻辑不变。
+Registration-gated datasets (IAM, CASIA, KHATT, …) are not used. If you
+obtain them, organize samples as "writer ID → image list" and plug them
+into `hwsim/realdata.py`; the features and fusion stay unchanged.
 
-## 局限与注意事项
+## Limitations
 
-- 标定混合了真实笔迹（拉丁书写体系）与合成伪书写者（其余文字系统）。
-  非拉丁文字的真实开放数据集稀缺，其真实场景表现可能略低于表中
-  合成指标；处于灰色地带的结果应谨慎对待。
-- 两张照片应为**不同拍摄/不同书写场合**的样本；同一张纸的两次翻拍
-  会天然得到高分。
-- 照片中最好有 ≥ 2 行、≥ 10 个字符的笔迹；单字比对不可靠。
-- 两张照片若为不同文字系统（如中文 vs 俄文），风格特征仍可计算，
-  但结论意义有限——本工具假设比较的是同一文字系统的笔迹。
-- 本工具输出的是统计相似度，**不构成司法笔迹鉴定意见**。
+- Calibration mixes real handwriting (Latin scripts) with synthetic
+  pseudo-writers (other scripts). Open real datasets for non-Latin
+  scripts are scarce, so real-world performance there may be somewhat
+  below the synthetic numbers; treat gray-zone results with caution.
+- The two photos should come from **different writing occasions /
+  shots**; re-photographing the same sheet trivially scores high.
+- Each photo should contain at least ~2 lines / 10 characters of writing;
+  single-character comparison is unreliable.
+- If the two photos use different scripts (e.g. Chinese vs Russian), the
+  style features still compute, but the conclusion means little — the
+  tool assumes same-script comparison.
+- The output is a statistical similarity, **not a forensic handwriting
+  examination**.
 
-## 项目结构
+## Project layout
 
 ```
-compare.py                  入口：比较两张照片
+compare.py                  entry point: compare two photos
 hwsim/
-  preprocess.py             照片 → 归一化二值笔迹
-  features.py               23 组跨语言风格特征（含双尺度 hinge）
-  similarity.py             距离 + GBM/LR 融合 + 阈值判定
-  fonts.py / corpus.py      字体发现 / 多语言语料
-  synthesize.py             伪书写者渲染 + 拍照效果增强
-  realdata.py               真实数据集加载（CVL 整页 / 词图重建整页）
-  eval_real.py              真实数据特征提取与独立评估
-  calibrate.py              合成+真实混合训练、EER 定阈值
-  cli.py                    中文报告 / JSON 输出
-scripts/download_fonts.py   下载开源手写字体（Google Fonts, OFL）
-scripts/download_datasets.py 下载真实笔迹数据集（Zenodo）
-scripts/make_demo_samples.py 生成演示样例
-data/calibration.json       标定结果（阈值、指标、LR 权重）
-data/fusion_gbm.pkl         梯度提升融合模型（可用 calibrate 再生）
-tests/                      单元测试
+  preprocess.py             photo -> normalized binary ink
+  features.py               23 cross-script style features (incl. 2-scale hinge)
+  similarity.py             distances + GBM/LR fusion + threshold verdict
+  fonts.py / corpus.py      font discovery / multilingual corpora
+  synthesize.py             pseudo-writer rendering + photo augmentation
+  realdata.py               real dataset loaders (CVL pages / word-image reassembly)
+  eval_real.py              real-data feature extraction & standalone evaluation
+  calibrate.py              synthetic+real training, EER thresholding
+  cli.py                    report (Chinese) / JSON output
+scripts/download_fonts.py   fetch open-license handwriting fonts (Google Fonts, OFL)
+scripts/download_datasets.py fetch real handwriting datasets (Zenodo)
+scripts/make_demo_samples.py generate demo image pairs
+data/calibration.json       calibration (threshold, metrics, LR weights)
+data/fusion_gbm.pkl         gradient-boosted fusion model (regenerable via calibrate)
+tests/                      unit tests
 ```
 
-代码采用 MIT 协议；训练用的第三方字体与数据集协议见 `LICENSE` 尾注。
+Code is MIT-licensed; third-party font and dataset licenses are listed at
+the end of `LICENSE`.
